@@ -7,6 +7,29 @@
 #include "mocks.hpp"
 #include "modules.h"
 
+namespace
+{
+struct srrip_test_bypass : champsim::modules::replacement {
+  using replacement::replacement;
+
+  explicit srrip_test_bypass(champsim::modules::ModuleBuilder) {}
+
+  void initialize_replacement() override {}
+  long find_victim(uint32_t, uint64_t, long, const champsim::cache_block*, champsim::address, champsim::address addr, access_type) override
+  {
+    if (addr == champsim::address{0xcafebabe})
+      return 1L;
+    return 0L;
+  }
+
+  void update_replacement_state(uint32_t, long, long, champsim::address, champsim::address, champsim::address, access_type, bool) override {}
+  void replacement_cache_fill(uint32_t, long, long, champsim::address, champsim::address, champsim::address, access_type) override {}
+  void replacement_final_stats() override {}
+};
+
+champsim::modules::replacement::register_module<srrip_test_bypass> srrip_test_bypass_register("444_srrip_test_bypass");
+} // namespace
+
 TEST_CASE("SRRIP matches the performance in the published work")
 {
   /*
@@ -40,6 +63,7 @@ TEST_CASE("SRRIP updates RRPV on cache fill through CACHE")
                 .add_parameter("upper_levels", std::vector<champsim::modules::channel_module*>{&mock_ul.queues})
                 .add_parameter("lower_level", static_cast<champsim::modules::channel_module*>(&mock_ll.queues))
                 .add_parameter("offset_bits", champsim::data::bits{6})
+                .clear_submodules("replacement")
                 .add_submodule("replacement", champsim::modules::ModuleBuilder{"444-srrip-repl", "srrip"})};
 
   std::array<champsim::operable*, 3> elements{{&mock_ll, &mock_ul, &uut}};
@@ -91,4 +115,56 @@ TEST_CASE("SRRIP updates RRPV on cache fill through CACHE")
 
   issue_and_drain(addr_c);
   CHECK(mock_ll.packet_count() == 5);
+}
+
+TEST_CASE("SRRIP ignores bypassed fills when chained with a bypass policy")
+{
+  constexpr uint64_t hit_latency = 2;
+  constexpr uint64_t fill_latency = 2;
+  do_nothing_MRC mock_ll;
+  to_wq_MRP mock_ul_seed;
+  to_rq_MRP mock_ul_test;
+  CACHE uut{champsim::modules::ModuleBuilder{"444-srrip-bypass-cache", "DEFAULT_CACHE", champsim::defaults::default_l2c()}
+                .add_parameter("mshr_size", static_cast<uint32_t>(8))
+                .add_parameter("num_sets", static_cast<uint32_t>(1))
+                .add_parameter("num_ways", static_cast<uint32_t>(1))
+                .add_parameter("upper_levels", std::vector<champsim::modules::channel_module*>{&mock_ul_seed.queues, &mock_ul_test.queues})
+                .add_parameter("lower_level", static_cast<champsim::modules::channel_module*>(&mock_ll.queues))
+                .add_parameter("hit_latency", static_cast<uint64_t>(hit_latency))
+                .add_parameter("fill_latency", static_cast<uint64_t>(fill_latency))
+                .add_parameter("offset_bits", champsim::data::bits{})
+                .clear_submodules("replacement")
+                .add_submodule("replacement", champsim::modules::ModuleBuilder{"444-srrip-bypass-srrip", "srrip"})
+                .add_submodule("replacement", champsim::modules::ModuleBuilder{"444-srrip-bypass-policy", "444_srrip_test_bypass"})};
+
+  std::array<champsim::operable*, 4> elements{{&mock_ll, &uut, &mock_ul_seed, &mock_ul_test}};
+  for (auto* elem : elements) {
+    elem->initialize();
+    elem->warmup = false;
+    elem->begin_phase();
+  }
+
+  decltype(mock_ul_seed)::request_type seed;
+  seed.address = champsim::address{0xdeadbeef};
+  seed.cpu = 0;
+  seed.type = access_type::WRITE;
+  REQUIRE(mock_ul_seed.issue(seed));
+
+  for (int i = 0; i < 100; ++i)
+    for (auto* elem : elements)
+      elem->_operate();
+
+  decltype(mock_ul_test)::request_type bypassed;
+  bypassed.address = champsim::address{0xcafebabe};
+  bypassed.cpu = 0;
+  bypassed.type = access_type::LOAD;
+  bypassed.instr_id = 1;
+  REQUIRE(mock_ul_test.issue(bypassed));
+
+  for (int i = 0; i < 100; ++i)
+    for (auto* elem : elements)
+      elem->_operate();
+
+  // Only the bypassed read reaches lower level; the seeded dirty line is not evicted and SRRIP does not throw.
+  REQUIRE_THAT(mock_ll.addresses, Catch::Matchers::RangeEquals(std::vector{bypassed.address}));
 }
